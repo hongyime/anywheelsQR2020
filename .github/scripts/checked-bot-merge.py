@@ -10,7 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+
+CHECK_FIELDS = 'name,bucket,state,workflow'
 
 BOTS = {
     'dependabot': {'dependabot[bot]'},
@@ -40,8 +43,30 @@ def decision(pr, required, checks, expected_head, allowed):
     return None
 
 
+_REPO = r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*'
+_ALLOWED_COMMANDS = [
+    (re.compile(rf'^api repos/{_REPO}/pulls/\d+$'), False),
+    (re.compile(rf'^api --paginate --slurp repos/{_REPO}/pulls\?state=open&per_page=100$'), False),
+    (re.compile(rf'^pr checks [1-9]\d* --repo {_REPO} --json {re.escape(CHECK_FIELDS)}$'), True),
+    (re.compile(rf'^pr checks [1-9]\d* --repo {_REPO} --required --json {re.escape(CHECK_FIELDS)}$'), True),
+    (re.compile(rf'^api --method PUT repos/{_REPO}/pulls/\d+/merge -f merge_method=squash -f sha=[0-9a-f]{{40}}$'), False),
+]
+
+
+def allowed_command(args, checks=False):
+    joined = ' '.join(args)
+    return any(pattern.fullmatch(joined) and checks == is_checks
+               for pattern, is_checks in _ALLOWED_COMMANDS)
+
+
 def gh(*args, checks=False):
-    result = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=45, check=False)
+    if not allowed_command(args, checks):
+        raise ValueError('command form not allowed')
+    executable = shutil.which('gh')
+    if not executable or not Path(executable).is_absolute():
+        raise RuntimeError('gh CLI not found')
+    result = subprocess.run([executable, *args], capture_output=True, text=True,
+                            timeout=45, check=False, shell=False)
     # gh pr checks uses 8 for pending and 1 for failed checks. Its JSON is still
     # evaluated below. Missing/malformed output or API failures never pass.
     accepted = {0, 1, 8} if checks else {0}
@@ -57,9 +82,8 @@ def inspect_and_merge(repo, number, allowed, event_head=None, dry_run=False):
     preliminary = decision(pr, [], [], event_head or head, allowed)
     if preliminary != 'a required Build Check / Build result is missing':
         return preliminary
-    fields = 'name,bucket,state,workflow'
-    required = gh('pr', 'checks', str(number), '--repo', repo, '--required', '--json', fields, checks=True)
-    checks = gh('pr', 'checks', str(number), '--repo', repo, '--json', fields, checks=True)
+    required = gh('pr', 'checks', str(number), '--repo', repo, '--required', '--json', CHECK_FIELDS, checks=True)
+    checks = gh('pr', 'checks', str(number), '--repo', repo, '--json', CHECK_FIELDS, checks=True)
     reason = decision(pr, required, checks, head, allowed)
     if reason:
         return reason
